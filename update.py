@@ -8,6 +8,7 @@ Usage:
     python update.py --days 14       look 14 days ahead instead of 7
     python update.py --all           make a report for every opponent
     python update.py --no-download   skip downloading (rebuild and report only, works offline)
+    python update.py --no-deploy     build everything but don't upload the website
 
 What it runs, in order:
     1. fetch_season.py      UCR's games this season           (only new games are downloaded)
@@ -16,11 +17,13 @@ What it runs, in order:
     4. label_rosters.py     re-match rosters to stats (picks up new games for every player)
     5. make_report.py       one report (web page + PDF) per opponent
     6. build_site.py        rebuild the website folder (site/) from every report
+    7. npx wrangler deploy  upload site/ to the ucr-scout Worker (settings in wrangler.jsonc)
 
 A couple of days before each game, run:  python update.py
 """
 
 import json
+import shutil
 import subprocess
 import sys
 from datetime import date, timedelta
@@ -31,6 +34,7 @@ SEASON = "2027"
 DATA_DIR = Path("data")
 OPP_FILE = DATA_DIR / f"opponents_{UCR_ID}_{SEASON}.json"
 ROSTER_FILE = DATA_DIR / f"rosters_{SEASON}.csv"
+SITE_URL = "https://ucr-scout.scout-scraper.workers.dev"
 
 
 def run(step, *args):
@@ -39,6 +43,21 @@ def run(step, *args):
     result = subprocess.run([sys.executable, *args])
     if result.returncode != 0:
         sys.exit(f"\nStopped: '{' '.join(args)}' failed. Fix the error above, then run update.py again.")
+
+
+def deploy():
+    """Upload site/ to the ucr-scout Worker with Wrangler. Returns True if it worked."""
+    print("\n=== Deploying the website ===", flush=True)
+    npx = shutil.which("npx")  # finds npx.cmd on Windows
+    if npx is None:
+        print("Can't find npx. Install Node.js (LTS) from nodejs.org, then run: npx wrangler deploy")
+        return False
+    result = subprocess.run([npx, "wrangler", "deploy"])
+    if result.returncode != 0:
+        print("\nThe deploy failed (see above). The reports and site/ are built; once it's fixed, run:")
+        print("    npx wrangler deploy")
+        return False
+    return True
 
 
 def teams_with_rosters():
@@ -52,6 +71,7 @@ def teams_with_rosters():
 def main():
     args = sys.argv[1:]
     download = "--no-download" not in args
+    upload = "--no-deploy" not in args
     make_all = "--all" in args
     days = 7
     if "--days" in args:
@@ -122,11 +142,22 @@ def main():
     # 6. Website: rebuild the site folder from every finished report
     run("Building the website", "build_site.py")
 
+    # 7. Upload the site to Cloudflare
+    deployed = False
+    if upload:
+        deployed = deploy()
+    else:
+        print("\nSkipping the website upload (--no-deploy).")
+
     print("\n=== Done ===")
     if made:
         print("Reports are in the reports folder. Open one with, for example:")
         print("    start reports\\denver-pioneers.pdf")
     print("Website preview:  start site\\index.html")
+    if deployed:
+        print(f"Live website:     {SITE_URL}")
+    else:
+        print("The live website was NOT updated. To upload it:  npx wrangler deploy")
 
 
 if __name__ == "__main__":

@@ -19,8 +19,9 @@ python update.py
 ```
 
 This downloads any new games, rebuilds the database, re-matches the rosters, makes a
-report and PDF for every opponent UCR plays in the next 7 days, and rebuilds the website
-folder. Reports land in the `reports` folder, the website in `site`.
+report and PDF for every opponent UCR plays in the next 7 days, rebuilds the website
+folder, and uploads it to the live website. Reports land in the `reports` folder, the
+website in `site`.
 
 Other ways to run it:
 
@@ -30,6 +31,7 @@ Other ways to run it:
 | `python update.py denver` | Makes the report for one team |
 | `python update.py --days 14` | Looks two weeks ahead instead of one |
 | `python update.py --no-download` | Skips the downloads, if you're offline or just changed the report code |
+| `python update.py --no-deploy` | Builds everything but doesn't upload the website (check `site\index.html` first) |
 
 Open things with, for example:
 
@@ -38,10 +40,12 @@ start reports\denver-pioneers.pdf
 start site\index.html
 ```
 
-Then push the new version to the live website (see [The website](#the-website)):
+The last step uploads `site` to the live website, https://ucr-scout.scout-scraper.workers.dev
+(see [The website](#the-website)). If you used `--no-deploy`, or the upload failed, upload it
+by hand from the project folder:
 
 ```
-npx wrangler pages deploy site --project-name ucr-scout --branch main --commit-dirty=true
+npx wrangler deploy
 ```
 
 ## What's in a report
@@ -133,35 +137,52 @@ Previews are never copied to the website. Try `--preview 12` to see this season 
   Played games are faded; teams without a report say "No report yet."
 - `site/reports/`: copies of every report and PDF (previews left out)
 
-The site is hosted on **Cloudflare Pages** and locked with **Cloudflare Access**, so only
-approved emails can open it (visitors enter their email and get a one-time code).
+The site is a static-assets **Cloudflare Worker** named `ucr-scout`, live at
+https://ucr-scout.scout-scraper.workers.dev, and locked with **Cloudflare Access**: only
+emails on the **UCR Staff** list can open it. Visitors enter their email and get a one-time
+PIN by email. The lock covers all traffic, both the live address and preview URLs.
 
-### One-time setup
+`wrangler.jsonc` in the project folder tells Wrangler what to upload:
+
+```jsonc
+{
+  "name": "ucr-scout",          // the Worker's name: keep it, or you'd get a new, unlocked Worker
+  "assets": { "directory": "./site" }
+}
+```
+
+`npx wrangler deploy` (run by `update.py`) uploads `site` to that Worker. There is no
+Worker code, just the files.
+
+**Who can get in:** Cloudflare dashboard -> **Workers & Pages** -> `ucr-scout` -> **Access**
+tab -> the **UCR Staff** policy. Add or remove emails there; no redeploy needed.
+
+### One-time setup (already done; for rebuilding from scratch)
 
 1. Free Cloudflare account at cloudflare.com, and Node.js (LTS) from nodejs.org
    (`winget install OpenJS.NodeJS.LTS` also works). Open a new PowerShell window afterwards.
 2. If PowerShell says `npm.ps1 cannot be loaded because running scripts is disabled`, run
    once: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then open a new window.
    (Or use `npx.cmd` instead of `npx`.)
-3. Log in and create the project, starting with a placeholder so nothing private is
-   public before the lock is on:
+3. Log in and deploy a placeholder first, so nothing private is public before the lock is on.
+   Temporarily set `"directory": "./placeholder"` in `wrangler.jsonc`, then:
    ```
    npx wrangler login
    mkdir placeholder
    Set-Content placeholder\index.html "Coming soon"
-   npx wrangler pages project create ucr-scout --production-branch main
-   npx wrangler pages deploy placeholder --project-name ucr-scout --branch main
+   npx wrangler deploy
    ```
-4. Lock it: Cloudflare dashboard -> **Zero Trust** (Free plan) -> **Settings ->
-   Authentication -> Login methods** (turn on **One-time PIN**) -> **Access -> Applications ->
-   Add an application -> Self-hosted**. Add two hostnames, `ucr-scout.pages.dev` and
-   `*.ucr-scout.pages.dev`, and an **Allow** policy listing each approved email.
-5. Test in an incognito window and on a phone (an email not on the list should be refused),
-   then deploy the real site with the command in [Before each game](#before-each-game) and
-   delete the `placeholder` folder.
+4. Lock it: dashboard -> **Workers & Pages** -> `ucr-scout` -> **Access** tab -> turn on
+   Cloudflare Access for **all traffic** (production and previews). Make the Zero Trust team
+   on the **Free** plan if asked. Add an **Allow** policy named **UCR Staff** that includes each
+   approved email, and make sure **One-time PIN** is on as the login method (Zero Trust ->
+   **Settings -> Authentication -> Login methods**).
+5. Test in an incognito window and on a phone (an email not on the list should be refused).
+6. Set `"directory": "./site"` back in `wrangler.jsonc`, run `python update.py`, and delete
+   the `placeholder` folder.
 
-**Cost:** free. Pages' free plan covers this easily, and Access is free for up to 50 users
-(then $7 per user per month).
+**Cost:** free. Static files on Workers' free plan are free, and Access is free for up to
+50 users (then $7 per user per month).
 
 ## How it fits together
 
@@ -190,6 +211,7 @@ ESPN  ->  download games  ->  database  ->  match rosters  ->  report  ->  websi
 | `replay_test.py` | Replays last season to find the best k values. Only prints; changes nothing |
 | `shot_zones.py` | Sorts shots into 8 court zones. Used by the report; can also run alone |
 | `rosters_2027_official.csv` | Official 2026-27 rosters copied from each school's athletics site. The only hand-entered file |
+| `wrangler.jsonc` | Cloudflare settings for the website: the Worker's name (`ucr-scout`) and the folder to upload (`site`) |
 | `find_player.py` | Search tool: `python find_player.py mbengue` or `python find_player.py --team howard 2026` |
 | `check_subs.py` | One-time check that ESPN's play-by-play includes substitutions (it does, in 2,774 of 3,179 games), needed for future lineup stats |
 | `check_sides.py` | One-time test that confirmed left and right on the shot chart |
