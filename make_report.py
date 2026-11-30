@@ -406,11 +406,12 @@ def game_lines(db, team_id, season):
     return lines
 
 
-def win_loss_trends(lines):
+def win_loss_trends(lines, min_each=2):
     """Average of each stat in wins vs losses, ranked by how clearly it separates them.
 
     Each game can carry a weight ("w", default 1), so last season's games can count
     less than this season's. With every weight equal, this is a plain average.
+    min_each: how many wins and how many losses a stat needs before it's shown.
     """
     wins = [ln for ln in lines if ln["won"]]
     losses = [ln for ln in lines if not ln["won"]]
@@ -424,7 +425,7 @@ def win_loss_trends(lines):
         w_vals = [(ln[key], ln.get("w", 1)) for ln in wins if ln.get(key) is not None]
         l_vals = [(ln[key], ln.get("w", 1)) for ln in losses if ln.get(key) is not None]
         all_vals = w_vals + l_vals
-        if len(w_vals) < 2 or len(l_vals) < 2:
+        if len(w_vals) < min_each or len(l_vals) < min_each or len(all_vals) < 2:
             continue
         mw, ml = wmean(w_vals), wmean(l_vals)
         mean = wmean(all_vals)
@@ -437,6 +438,114 @@ def win_loss_trends(lines):
                     "context": key in ("pts", "opp_pts")})
     out.sort(key=lambda r: (not r["context"], -abs(r["effect"])))
     return out, len(wins), len(losses)
+
+
+# ---------------------------------------------------------------- this season in detail
+
+TWO_WORD_MASCOTS = ("Golden Bears", "Golden Eagles", "Golden Gophers", "Blue Devils", "Tar Heels",
+                    "Red Storm", "Fighting Irish", "Horned Frogs", "Yellow Jackets", "Mean Green",
+                    "Nittany Lions", "Sun Devils", "Red Raiders", "Fighting Camels", "Golden Hurricane",
+                    "Rainbow Warriors", "Blue Hens", "Big Red", "Crimson Tide", "Scarlet Knights")
+
+
+def short_name(team_name):
+    """'UC Irvine Anteaters' -> 'UC Irvine', 'California Golden Bears' -> 'California'."""
+    for mascot in TWO_WORD_MASCOTS:
+        if team_name.endswith(" " + mascot):
+            return team_name[: -len(mascot) - 1]
+    words = team_name.split()
+    return " ".join(words[:-1]) if len(words) > 1 else team_name
+
+
+def season_games(db, team_id, season):
+    """This team's games in date order: date, opponent, home/away, score, both teams' box stats."""
+    names = dict(db.execute("SELECT team_id, name FROM teams"))
+    games = db.execute(
+        """SELECT game_id, date, home_id, away_id, home_score, away_score, neutral_site FROM games
+           WHERE season = ? AND (home_id = ? OR away_id = ?) ORDER BY date, game_id""",
+        (season, team_id, team_id)).fetchall()
+    stats = {}
+    for gid, tid, stat, value in db.execute(
+            """SELECT ts.game_id, ts.team_id, ts.stat, ts.value FROM team_stats ts JOIN games g USING (game_id)
+               WHERE g.season = ? AND (g.home_id = ? OR g.away_id = ?)""", (season, team_id, team_id)):
+        stats.setdefault(gid, {}).setdefault("us" if tid == team_id else "them", {})[stat] = value
+    out = []
+    for gid, d, home_id, away_id, hs, as_, neutral in games:
+        if hs is None or as_ is None:
+            continue
+        home = home_id == team_id
+        mine, theirs = (hs, as_) if home else (as_, hs)
+        opp = away_id if home else home_id
+        out.append({"game_id": gid, "date": d, "opp": short_name(names.get(opp, "?")),
+                    "where": "N" if neutral else ("H" if home else "A"),
+                    "won": mine > theirs, "pts": mine, "opp_pts": theirs,
+                    "us": stats.get(gid, {}).get("us", {}), "them": stats.get(gid, {}).get("them", {})})
+    return out
+
+
+def player_games(db, team_id, season, games):
+    """{athlete_id: [one dict per game he played: won, PTS, REB, FGM, ...]}"""
+    won = {g["game_id"]: g["won"] for g in games}
+    rows = {}
+    for gid, aid, stat, value in db.execute(
+            """SELECT ps.game_id, ps.athlete_id, ps.stat, ps.value FROM player_stats ps
+               JOIN games g USING (game_id) WHERE g.season = ? AND ps.team_id = ?""", (season, team_id)):
+        if gid in won:
+            rows.setdefault(aid, {}).setdefault(gid, {"won": won[gid]})[stat] = value or 0
+    return {aid: list(by_game.values()) for aid, by_game in rows.items()}
+
+
+def add_up(game_rows):
+    out = {}
+    for g in game_rows:
+        for k, v in g.items():
+            if k != "won":
+                out[k] = out.get(k, 0) + v
+    return out
+
+
+def team_zones(db, team_id, season, basket_y, by_player=False):
+    """The team's own shots this season by coarse zone (or one table per shooter)."""
+    out = {}
+    for aid, x, y, three, made in db.execute(
+            """SELECT s.athlete_id, s.x, s.y, s.is_three, s.made FROM shots s JOIN games g USING (game_id)
+               WHERE g.season = ? AND s.team_id = ?""", (season, team_id)):
+        z = COARSE[shot_zones.zone_for({"x": x, "y": y, "three": bool(three)}, basket_y)]
+        key = aid if by_player else "team"
+        counts = out.setdefault(key, {zz: [0, 0] for zz in COARSE_ORDER})
+        counts[z][1] += 1
+        counts[z][0] += made
+    return out if by_player else out.get("team", {zz: [0, 0] for zz in COARSE_ORDER})
+
+
+def game_numbers(g):
+    """The key numbers for one game, from season_games()."""
+    us, them = g["us"], g["them"]
+    gv = lambda d, k: d.get(k, 0)
+    return {
+        "pts": g["pts"], "opp_pts": g["opp_pts"],
+        "fg": pct(gv(us, "fieldGoalsMade"), gv(us, "fieldGoalsAttempted")),
+        "three": pct(gv(us, "threePointFieldGoalsMade"), gv(us, "threePointFieldGoalsAttempted")),
+        "three_a": us.get("threePointFieldGoalsAttempted"),
+        "fta": us.get("freeThrowsAttempted"),
+        "reb_margin": (us["totalRebounds"] - them["totalRebounds"])
+                      if "totalRebounds" in us and "totalRebounds" in them else None,
+        "to": us.get("turnovers"), "opp_to": them.get("turnovers"),
+        "opp_fg": pct(gv(them, "fieldGoalsMade"), gv(them, "fieldGoalsAttempted")),
+        "opp_three": pct(gv(them, "threePointFieldGoalsMade"), gv(them, "threePointFieldGoalsAttempted")),
+    }
+
+
+RECENT_STATS = [("pts", "Points scored", "", True), ("opp_pts", "Points allowed", "", False),
+                ("fg", "FG %", "%", True), ("three", "3PT %", "%", True), ("three_a", "3PT attempts", "", None),
+                ("fta", "Free throw attempts", "", True), ("reb_margin", "Rebound margin", "", True),
+                ("to", "Turnovers", "", False), ("opp_to", "Turnovers forced", "", True),
+                ("opp_fg", "Opponent FG %", "%", False)]
+
+
+def avg(values):
+    values = [v for v in values if v is not None]
+    return sum(values) / len(values) if values else None
 
 
 # ---------------------------------------------------------------- html helpers
@@ -714,8 +823,36 @@ def main():
     last_record, cur_record = record(last_lines), record(cur_lines)
     trends, n_wins, n_losses = win_loss_trends(last_lines + cur_lines)
 
+    # This season, shown on its own (not blended): game log, recent form, wins vs losses,
+    # each player in wins and losses, and where they're shooting well.
+    cur_games = season_games(db, team_id, SEASON)
+    cur_wl = win_loss_trends(cur_lines, min_each=1) if cur_lines else ([], 0, 0)
+    cur_player_games = player_games(db, team_id, SEASON, cur_games) if cur_games else {}
+    cur_team_zones = team_zones(db, team_id, SEASON, basket_y) if cur_games else None
+    cur_player_zones = team_zones(db, team_id, SEASON, basket_y, by_player=True) if cur_games else {}
+    roster_by_id = {r["espn_athlete_id"]: r for r in roster if r["espn_athlete_id"]}
+    espn_names = dict(db.execute("SELECT athlete_id, name FROM players"))
+    top_scorer = {}
+    for gid, aid, pts in db.execute(
+            """SELECT ps.game_id, ps.athlete_id, ps.value FROM player_stats ps JOIN games g USING (game_id)
+               WHERE g.season = ? AND ps.team_id = ? AND ps.stat = 'PTS'""", (SEASON, team_id)):
+        if pts is not None and (gid not in top_scorer or pts > top_scorer[gid][1]):
+            top_scorer[gid] = (aid, pts)
+
     former_ucr = [r for r, _ in players if r["last_season_team_id"] == UCR_ID and r["status"] == "Transfer"]
     db.close()
+
+    def player_label(aid):
+        r = roster_by_id.get(aid)
+        if r:
+            return f"{esc(r['player'])} <span class='soft'>#{esc(r['jersey'])}</span>"
+        return f"{esc(espn_names.get(aid, 'Unknown'))} <span class='soft'>(not on roster file)</span>"
+
+    def last_name(aid):
+        r = roster_by_id.get(aid)
+        name = r["player"] if r else espn_names.get(aid, "?")
+        return name.split()[-1] if name.split()[-1].rstrip(".").lower() not in ("jr", "sr", "ii", "iii", "iv") \
+            else " ".join(name.split()[-2:])
 
     # --- trust level for last season's team numbers
     if continuity is None:
@@ -749,7 +886,7 @@ def main():
     def label_for(season):
         return f"{season - 1}-{str(season)[2:]}"
 
-    short = esc(team_name.split()[0])
+    short = esc(short_name(team_name))
 
     if preview is not None:
         w(f"<div class='callout'><strong>PREVIEW, NOT A REAL REPORT.</strong> To test the blending, {short}'s "
@@ -801,6 +938,185 @@ def main():
           "shows how much of each estimate is this season. Offense uses what the current players did last season; "
           "defense and rebounding use last season's team, since those carry over with the coach.</p></section>")
 
+    # --- this season in detail (raw, not blended), only once games exist
+    if cur_games:
+        n_games = len(cur_games)
+        small = " <span class='flag'>small sample</span>" if n_games < 5 else ""
+        w(f"<section class='pagebreak'><h2>This season, game by game ({label_for(SEASON)}){small}</h2>"
+          "<div class='panel scroll'><table><thead><tr><th class='left'>Date</th><th class='left'>Opponent</th>"
+          "<th class='left'>Result</th><th>FG%</th><th>3PM-A</th><th>FT att</th><th>Reb +/-</th>"
+          "<th>TO</th><th>Opp FG%</th><th class='left'>Top scorer</th></tr></thead><tbody>")
+        for g in cur_games:
+            nums = game_numbers(g)
+            us = g["us"]
+            vs = {"H": "vs", "A": "at", "N": "vs"}[g["where"]] + " "
+            res = "W" if g["won"] else "L"
+            top = top_scorer.get(g["game_id"])
+            three = (f"{int(us.get('threePointFieldGoalsMade', 0))}-{int(us.get('threePointFieldGoalsAttempted', 0))}"
+                     if us else "–")
+            reb = "–" if nums["reb_margin"] is None else f"{nums['reb_margin']:+.0f}"
+            w(f"<tr><td class='left'>{esc(g['date'][5:].replace('-', '/'))}</td>"
+              f"<td class='left'>{vs}{esc(g['opp'])}{' (N)' if g['where'] == 'N' else ''}</td>"
+              f"<td class='left {'up' if g['won'] else 'down'}'>{res} {int(g['pts'])}-{int(g['opp_pts'])}</td>"
+              f"<td>{fmt(nums['fg'])}</td><td>{three}</td><td>{fmt(nums['fta'], 0)}</td>"
+              f"<td>{reb}</td>"
+              f"<td>{fmt(nums['to'], 0)}</td><td>{fmt(nums['opp_fg'])}</td>"
+              f"<td class='left'>{(last_name(top[0]) + ' ' + str(int(top[1]))) if top else '–'}</td></tr>")
+        w("</tbody></table></div></section>")
+
+        # recent form: last few games vs the season so far
+        recent_n = 5 if n_games >= 8 else (3 if n_games >= 5 else 0)
+        if recent_n:
+            last_games = [game_numbers(g) for g in cur_games[-recent_n:]]
+            all_games = [game_numbers(g) for g in cur_games]
+            rec_w = sum(g["won"] for g in cur_games[-recent_n:])
+            w(f"<section><h2>Recent form: last {recent_n} games ({rec_w}-{recent_n - rec_w}) vs the season</h2>"
+              "<div class='panel scroll'><table><thead><tr><th class='left'>Per game</th>"
+              f"<th>Last {recent_n}</th><th>Season</th><th>Change</th></tr></thead><tbody>")
+            for key, label, suf, better in RECENT_STATS:
+                a, b = avg(gn[key] for gn in last_games), avg(gn[key] for gn in all_games)
+                if a is None or b is None:
+                    continue
+                diff = a - b
+                cls = "soft"
+                if better is not None and abs(diff) >= (3 if suf else 2):
+                    cls = "up" if (diff > 0) == better else "down"
+                w(f"<tr><td>{label}</td><td class='name'>{fmt(a, 1, suf)}</td><td>{fmt(b, 1, suf)}</td>"
+                  f"<td class='{cls}'>{diff:+.1f}</td></tr>")
+            w("</tbody></table></div><p class='note'>Green means trending better for them, orange worse "
+              "(changes of 2+ for counts, 3+ points for percentages).</p></section>")
+
+        # team: wins vs losses, this season only
+        cur_trends, cw, cl = cur_wl
+        w(f"<section><h2>This season: what decides their games ({cw}-{cl})</h2>")
+        if cw and cl:
+            ranked = [t for t in cur_trends if not t["context"]]
+            w("<div class='panel pad'><ul class='bullets'>")
+            for tr in ranked[:3]:
+                w(f"<li><strong>{tr['label']}:</strong> {fmt(tr['win'], tr['d'], tr['suf'])} in wins vs "
+                  f"{fmt(tr['loss'], tr['d'], tr['suf'])} in losses.</li>")
+            w("</ul></div><div class='panel scroll'><table><thead><tr><th class='left'>Per game</th>"
+              "<th>In wins</th><th>In losses</th><th>Difference</th></tr></thead><tbody>")
+            for tr in cur_trends:
+                strong = " class='name'" if tr in ranked[:3] else (" class='soft'" if tr["context"] else "")
+                w(f"<tr><td{strong}>{tr['label']}</td><td>{fmt(tr['win'], tr['d'], tr['suf'])}</td>"
+                  f"<td>{fmt(tr['loss'], tr['d'], tr['suf'])}</td><td>{tr['win'] - tr['loss']:+.{tr['d']}f}</td></tr>")
+            w("</tbody></table></div>")
+            if min(cw, cl) < 3:
+                few = min(cw, cl)
+                word = ("win" if few == 1 else "wins") if cw < cl else ("loss" if few == 1 else "losses")
+                w(f"<p class='note'><span class='flag'>Small sample:</span> only {few} {word} so far, "
+                  "so one game moves these a lot.</p>")
+        else:
+            w(f"<p class='note'>{'No losses' if cw else 'No wins'} yet this season, so there's nothing to compare. "
+              "The game-by-game table above shows how each game went.</p>")
+        w("</section>")
+
+        # players: season line, and how each does in wins vs losses
+        prow = []
+        for aid, rows in cur_player_games.items():
+            t = add_up(rows)
+            t["GP"] = len(rows)
+            wins_rows = [g for g in rows if g["won"]]
+            loss_rows = [g for g in rows if not g["won"]]
+            tw, tl = add_up(wins_rows), add_up(loss_rows)
+            last_t = totals.get(aid, {})
+            prow.append({"aid": aid, "t": t, "wn": len(wins_rows), "ln": len(loss_rows),
+                         "w_ppg": tw.get("PTS", 0) / len(wins_rows) if wins_rows else None,
+                         "l_ppg": tl.get("PTS", 0) / len(loss_rows) if loss_rows else None,
+                         "w_fg": pct(tw.get("FGM", 0), tw.get("FGA", 0)),
+                         "l_fg": pct(tl.get("FGM", 0), tl.get("FGA", 0)),
+                         "last_ppg": per_game(last_t, "PTS") if last_t.get("GP") else None})
+        prow.sort(key=lambda p: -p["t"].get("MIN", 0))
+        w(f"<section class='pagebreak'><h2>This season: players ({label_for(SEASON)}, {n_games} games)</h2>"
+          "<div class='panel scroll'><table><thead><tr><th class='left sticky'>Player</th><th>GP</th><th>MPG</th>"
+          "<th>PPG</th><th>RPG</th><th>APG</th><th>TO</th><th>FG%</th><th>3PM-A/g</th><th>3P%</th><th>FT%</th>"
+          "<th>eFG%</th><th>PPG in W</th><th>PPG in L</th><th>FG% in W</th><th>FG% in L</th>"
+          "<th>vs last yr PPG</th></tr></thead><tbody>")
+        for p in prow:
+            t = p["t"]
+            change = (per_game(t, "PTS") - p["last_ppg"]) if p["last_ppg"] is not None else None
+            ch_cls = "soft" if change is None or abs(change) < 3 else ("up" if change > 0 else "down")
+            w(f"<tr><td class='name left sticky'>{player_label(p['aid'])}</td><td>{int(t['GP'])}</td>"
+              f"<td>{fmt(per_game(t, 'MIN'))}</td><td class='name'>{fmt(per_game(t, 'PTS'))}</td>"
+              f"<td>{fmt(per_game(t, 'REB'))}</td><td>{fmt(per_game(t, 'AST'))}</td><td>{fmt(per_game(t, 'TO'))}</td>"
+              f"<td>{fmt(pct(t.get('FGM', 0), t.get('FGA', 0)))}</td>"
+              f"<td>{fmt(per_game(t, '3PTM'))}-{fmt(per_game(t, '3PTA'))}</td>"
+              f"<td>{fmt(pct(t.get('3PTM', 0), t.get('3PTA', 0)))}</td>"
+              f"<td>{fmt(pct(t.get('FTM', 0), t.get('FTA', 0)))}</td>"
+              f"<td>{fmt(pct(t.get('FGM', 0) + 0.5 * t.get('3PTM', 0), t.get('FGA', 0)))}</td>"
+              f"<td>{fmt(p['w_ppg'])}</td><td>{fmt(p['l_ppg'])}</td>"
+              f"<td>{fmt(p['w_fg'])}</td><td>{fmt(p['l_fg'])}</td>"
+              f"<td class='{ch_cls}'>{'new' if change is None else f'{change:+.1f}'}</td></tr>")
+        w("</tbody></table></div>")
+        swings = [p for p in prow if p["wn"] >= 2 and p["ln"] >= 2 and p["w_ppg"] is not None
+                  and abs(p["w_ppg"] - p["l_ppg"]) >= 4]
+        swings.sort(key=lambda p: -abs(p["w_ppg"] - p["l_ppg"]))
+        if swings:
+            w("<div class='panel pad'><ul class='bullets'>")
+            for p in swings[:4]:
+                w(f"<li><strong>{player_label(p['aid'])}:</strong> {fmt(p['w_ppg'])} ppg on "
+                  f"{fmt(p['w_fg'])}% in wins vs {fmt(p['l_ppg'])} ppg on {fmt(p['l_fg'])}% in losses.</li>")
+            w("</ul></div>")
+        w("<p class='note'>This season only, sorted by minutes. <strong>vs last yr PPG</strong> compares with his "
+          "own scoring last season, wherever he played (\"new\" = no D1 stats last season). Players who swing 4+ "
+          "points between wins and losses (2+ games of each) are called out above.</p></section>")
+
+        # shooting strengths this season
+        cur_total = sum(a for _, a in cur_team_zones.values())
+        last_total = sum(a for _, a in opp_coarse.values())
+        w(f"<section><h2>This season: where they're shooting well ({cur_total} shots charted)</h2>"
+          "<div class='panel scroll'><table><thead><tr><th class='left'>Zone</th><th>Share</th><th></th>"
+          "<th>FG% this season</th><th>Made-att</th><th>D1 avg FG%</th><th>vs D1</th>"
+          "<th>Share last season</th><th>FG% last season</th></tr></thead><tbody>")
+        for z in COARSE_ORDER:
+            made, att = cur_team_zones[z]
+            dm, da = d1_coarse[z]
+            lm, la = opp_coarse[z]
+            share = 100 * att / cur_total if cur_total else 0
+            fg, d1fg = pct(made, att), pct(dm, da)
+            diff = fg - d1fg if fg is not None and d1fg is not None else None
+            cls = "soft" if diff is None or att < SMALL_SHOTS or abs(diff) < 5 else ("up" if diff > 0 else "down")
+            w(f"<tr><td>{z}{' <span class=flag>small sample</span>' if 0 < att < SMALL_SHOTS else ''}</td>"
+              f"<td>{share:.0f}%</td><td><div class='bar'><div style='width:{min(share * 2.5, 100):.0f}%'></div></div></td>"
+              f"<td class='name'>{fmt(fg)}</td><td>{made}-{att}</td><td class='soft'>{fmt(d1fg)}</td>"
+              f"<td class='{cls}'>{'–' if diff is None else f'{diff:+.1f}'}</td>"
+              f"<td class='soft'>{100 * la / last_total if last_total else 0:.0f}%</td><td class='soft'>{fmt(pct(lm, la))}</td></tr>")
+        w("</tbody></table></div>")
+
+        # each player's zones this season
+        shooters = [(aid, zc) for aid, zc in cur_player_zones.items() if sum(a for _, a in zc.values()) >= 15]
+        shooters.sort(key=lambda s: -sum(a for _, a in s[1].values()))
+        strengths = []
+        if shooters:
+            w("<div class='panel scroll'><table><thead><tr><th class='left sticky'>Player</th>"
+              + "".join(f"<th>{z}</th>" for z in COARSE_ORDER) + "<th>FGA</th></tr></thead><tbody>")
+            for aid, zc in shooters:
+                cells = []
+                for z in COARSE_ORDER:
+                    made, att = zc[z]
+                    fg, d1fg = pct(made, att), pct(*d1_coarse[z])
+                    cls = ""
+                    if att >= 8 and fg is not None and d1fg is not None:
+                        if fg - d1fg >= 8:
+                            cls = "up"
+                            strengths.append((fg - d1fg, aid, z, made, att, fg))
+                        elif fg - d1fg <= -10:
+                            cls = "down"
+                    cells.append(f"<td class='{cls}'>{made}-{att}" + (f" <span class='soft'>({fg:.0f}%)</span>" if att else "") + "</td>")
+                w(f"<tr><td class='name left sticky'>{player_label(aid)}</td>{''.join(cells)}"
+                  f"<td>{sum(a for _, a in zc.values())}</td></tr>")
+            w("</tbody></table></div>")
+        if strengths:
+            strengths.sort(key=lambda s: -s[0])
+            w("<div class='panel pad'><strong>Shooting strengths this season</strong><ul class='bullets'>")
+            for _, aid, z, made, att, fg in strengths[:5]:
+                w(f"<li>{player_label(aid)}: {made}-{att} ({fg:.0f}%) on {z.lower()} shots</li>")
+            w("</ul></div>")
+        w("<p class='note'>From this season's play-by-play. Green cells are zones where a player shoots 8+ points "
+          "better than the D1 average on 8+ attempts; orange are 10+ points worse. Players with 15+ charted shots "
+          "are shown. Zones are approximate because shot locations are charted by hand.</p></section>")
+
     # --- top 3
     w("<section><h2>Top 3 players</h2><div class='cards'>")
     for c in top_cards:
@@ -839,6 +1155,13 @@ def main():
             w("</tbody></table>")
         if c["tags"]:
             w("<div>" + " ".join(f"<span class='tag'>{esc(tg)}</span>" for tg in c["tags"]) + "</div>")
+        cur = cur_totals.get(r["espn_athlete_id"], {})
+        if cur.get("GP"):
+            w(f"<div class='small'><strong>{label_for(SEASON)} only ({int(cur['GP'])} games):</strong> "
+              f"{fmt(per_game(cur, 'PTS'))} ppg, {fmt(per_game(cur, 'REB'))} rpg, {fmt(per_game(cur, 'AST'))} apg · "
+              f"FG {fmt(pct(cur.get('FGM', 0), cur.get('FGA', 0)))}% · "
+              f"3P {int(cur.get('3PTM', 0))}-{int(cur.get('3PTA', 0))} "
+              f"({fmt(pct(cur.get('3PTM', 0), cur.get('3PTA', 0)))}%)</div>")
         basis = []
         if c["last_gp"]:
             basis.append(f"{label_for(LAST_SEASON)} at {esc(where)}: {int(c['last_gp'])} games")
@@ -859,7 +1182,7 @@ def main():
       "a game at 35% or better for a volume shooter.</p></section>")
 
     # --- how they score
-    w(f"<section><h2>How they score</h2><div class='tiles'>")
+    w(f"<section><h2>How they score: current roster, {label_for(LAST_SEASON)}</h2><div class='tiles'>")
     if roster_mix:
         tile("Points from 2s", f"{roster_mix['two']:.0f}%")
         tile("Points from 3s", f"{roster_mix['three']:.0f}%")
@@ -875,7 +1198,7 @@ def main():
     # --- shot profile vs D1 average
     opp_total = sum(a for _, a in opp_coarse.values())
     d1_total = sum(a for _, a in d1_coarse.values())
-    w(f"<section><h2>Shot profile</h2><div class='panel scroll'><table><thead><tr>"
+    w(f"<section><h2>Shot profile: current roster, {label_for(LAST_SEASON)}</h2><div class='panel scroll'><table><thead><tr>"
       f"<th class='left'>Zone</th><th>{short} share</th><th></th><th>{short} FG%</th>"
       f"<th>D1 avg share</th><th>D1 avg FG%</th><th>vs average</th></tr></thead><tbody>")
     diffs = []
@@ -912,7 +1235,7 @@ def main():
         games_used.append(f"{label_for(LAST_SEASON)} ({last_record[0]}-{last_record[1]})")
     if cur_lines:
         games_used.append(f"{label_for(SEASON)} ({cur_record[0]}-{cur_record[1]})")
-    w("<section><h2>What decides their games: wins vs losses, " + " + ".join(games_used) + "</h2>")
+    w("<section><h2>Wins vs losses, both seasons combined: " + " + ".join(games_used) + "</h2>")
     if last_lines and cur_lines:
         w(f"<p class='note'>Last season's games together count like {blend.K_TRENDS} games and each game this "
           f"season counts as one, so this season makes up <strong>{100 * trend_weight:.0f}%</strong> of these "
